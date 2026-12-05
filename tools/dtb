@@ -1,0 +1,64 @@
+#!/bin/sh
+
+# Create the distrobox with no arguments; with arguments enter and run the command.
+
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+ROOT_DIR="$(dirname "$SCRIPT_DIR")"
+IMAGE="pm3-utils:local"
+CONTAINER="pm3"
+
+if [ $# -eq 0 ]; then
+    # Create the container once, mounted at the same path.
+    if ! distrobox list 2>/dev/null | grep -qw "$CONTAINER"; then
+        if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "image '$IMAGE' not found; run '$SCRIPT_DIR/do' first" >&2
+            exit 1
+        fi
+        # --no-entry: do not create a .desktop file in the host home.
+        distrobox create --name "$CONTAINER" --image "$IMAGE" \
+            --no-entry --volume "$ROOT_DIR:$ROOT_DIR" || exit 1
+    fi
+
+    # Add the host UART GID inside the container; the host is left untouched.
+    gid="$(stat -c %g /dev/ttyACM* 2>/dev/null | head -n1)"
+    if [ -z "$gid" ]; then
+        if [ -f /etc/arch-release ]; then
+            gid="$(getent group uucp | cut -d: -f3)"
+        else
+            gid="$(getent group dialout | cut -d: -f3)"
+        fi
+        [ -n "$gid" ] || gid="$(getent group dialout | cut -d: -f3)"
+        [ -n "$gid" ] || gid="$(getent group uucp | cut -d: -f3)"
+    fi
+    user="$(id -un)"
+    if [ -n "$gid" ]; then
+        distrobox enter "$CONTAINER" -- sudo sh -c '
+            set -e
+            gid="$1"
+            user="$2"
+            group="$(getent group "$gid" | cut -d: -f1)"
+            [ -n "$group" ] || { group=pm3-uart; groupadd -g "$gid" "$group"; }
+            usermod -aG "$group" "$user"
+        ' sh "$gid" "$user" || exit 1
+    fi
+
+    # Put the repo's pm3 helpers in PATH inside the container.
+    distrobox enter "$CONTAINER" -- sudo sh -c '
+        set -e
+        dir="$1"
+        mkdir -p /usr/local/bin
+        for name in pm3 pm3-flash pm3-flash-all pm3-flash-bootrom pm3-flash-fullimage; do
+            printf "#!/bin/sh\nexec \"%s/%s\" \"\$@\"\n" "$dir" "$name" > "/usr/local/bin/$name"
+            chmod 755 "/usr/local/bin/$name"
+        done
+    ' sh "$ROOT_DIR" || exit 1
+    exit 0
+fi
+
+if ! distrobox list 2>/dev/null | grep -qw "$CONTAINER"; then
+    echo "distrobox '$CONTAINER' does not exist; run '$SCRIPT_DIR/dtb' first" >&2
+    exit 1
+fi
+
+# Reuse the persistent container; packages installed inside survive.
+exec distrobox enter "$CONTAINER" -- "$@"

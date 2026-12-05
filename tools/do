@@ -1,0 +1,33 @@
+#!/bin/sh
+
+# Build the image with no arguments; with arguments run a temporary container.
+
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+ROOT_DIR="$(dirname "$SCRIPT_DIR")"
+IMAGE="pm3-utils:local"
+
+if [ $# -eq 0 ]; then
+    # Use the host UID/GID so files created in the mounted repo are owned
+    # by the user, not root.
+    exec docker buildx build \
+        --build-arg "UID=$(id -u)" --build-arg "GID=$(id -g)" \
+        -f "$SCRIPT_DIR/Dockerfile" -t "$IMAGE" "$SCRIPT_DIR"
+fi
+
+# -it only when there is a terminal, so it also works from scripts.
+tty_flags=""
+[ -t 0 ] && [ -t 1 ] && tty_flags="-it"
+
+# First USB Proxmark, if connected. --device grants access to the node and
+# --group-add uses the real dialout/uucp GID so it can be read and written.
+dev="$(ls /dev/ttyACM* 2>/dev/null | head -n1)"
+[ -n "$dev" ] && dev_flags="--device=$dev --group-add=$(stat -c %g "$dev")"
+
+# If a Bluetooth adapter exists, add HCI/raw socket caps and disable seccomp,
+# which may block AF_BLUETOOTH by default.
+ls /sys/class/bluetooth/hci* >/dev/null 2>&1 && \
+    bt_flags="--cap-add=NET_RAW --cap-add=NET_ADMIN --security-opt seccomp=unconfined"
+
+# Temporary container: mount the repo at the same path and run the command.
+exec docker run $tty_flags --rm --network=host $dev_flags $bt_flags \
+    -v "$ROOT_DIR:$ROOT_DIR" -w "$ROOT_DIR" "$IMAGE" "$@"
